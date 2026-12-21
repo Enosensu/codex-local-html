@@ -1,0 +1,20 @@
+{
+  "name": "local-browser-tools",
+  "interface": {
+    "displayName": "本地浏览器工具"
+  },
+  "plugins": [
+    {
+      "name": "local-html",
+      "source": {
+        "source": "local",
+        "path": "./plugins/local-html"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

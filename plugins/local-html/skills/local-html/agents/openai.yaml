@@ -1,0 +1,4 @@
+interface:
+  display_name: "中文网页助手"
+  short_description: "打开中文路径的本地 HTML，或为 Codex 浏览器按钮启用自动补开"
+  default_prompt: "用 $local-html 启用本次 Codex 会话的中文网页自动补开。"

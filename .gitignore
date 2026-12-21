@@ -1,0 +1,13 @@
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/.agents/
+!/plugins/
+__pycache__/
+*.py[cod]
+*.log
+.env
+*.zip
+*.html
+*.htm
