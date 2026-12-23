@@ -1,6 +1,8 @@
 """Local HTML fallback for Windows Codex. Python 3.12+, standard library only."""
 import ctypes as c
 from ctypes import wintypes as w
+from datetime import datetime, timezone
+import json
 import os, re, sys, time, subprocess
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -20,7 +22,62 @@ process=api('OpenProcess',w.HANDLE,w.DWORD,w.BOOL,w.DWORD)
 wait=api('WaitForSingleObject',w.DWORD,w.HANDLE,w.DWORD)
 close=api('CloseHandle',w.BOOL,w.HANDLE)
 
+
+CONFIG = Path(os.environ['LOCALAPPDATA'])/'CodexLocalHtml'/'folders.json'
+drive_type = api('GetDriveTypeW', w.UINT, w.LPCWSTR)
+
+
+def validate_folder(raw):
+    folder = Path(raw)
+    if (not re.match(r'^[a-zA-Z]:[\\/]', raw) or ':' in raw[2:]
+            or '..' in folder.parts or folder == Path(folder.anchor)
+            or drive_type(folder.anchor) != 3):
+        raise ValueError('expected a folder on a fixed local drive')
+    if any(x.is_symlink() or x.is_junction() for x in [*reversed(folder.parents), folder]):
+        raise ValueError('redirected directory')
+    if not folder.is_dir():
+        raise ValueError('missing directory')
+    return folder.resolve(strict=True)
+
+
+def configured():
+    try:
+        data = json.loads(CONFIG.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        return []
+    if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
+        raise ValueError('invalid folder list')
+    return data
+
+
+def extra_roots():
+    try:
+        for raw in configured():
+            try:
+                yield validate_folder(raw)
+            except (OSError, RuntimeError, ValueError):
+                continue
+    except (ValueError, OSError):
+        return
+
+
+def set_folder(raw, add):
+    entries = configured()
+    if add:
+        folder = validate_folder(raw)
+        if folder not in map(Path, entries):
+            entries.append(str(folder))
+    else:
+        entries = [x for x in entries if Path(x) != Path(raw)]
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_suffix('.tmp')
+    tmp.write_text(json.dumps(entries, indent=2), encoding='utf-8')
+    tmp.replace(CONFIG)
+    print('Folder list updated')
+
+
 def resolve(raw):
+    roots = [*ROOTS, *extra_roots()]
     if raw.lower().startswith('file:'):
         if not re.match(r'^file:///[a-zA-Z]:/',raw,re.I):
             raise ValueError('local drive URLs only')
@@ -31,12 +88,12 @@ def resolve(raw):
     if not re.match(r'^[a-zA-Z]:[\\/]',raw) or ':' in raw[2:] or any(ord(x)<32 for x in raw):
         raise ValueError('invalid path')
     p=Path(raw)
-    if '..' in p.parts or p.suffix.lower() not in ('.htm','.html') or not any(p.is_relative_to(r) for r in ROOTS):
+    if drive_type(p.anchor) != 3 or '..' in p.parts or p.suffix.lower() not in ('.htm','.html') or not any(p.is_relative_to(r) for r in roots):
         raise ValueError('outside allowed HTML folders')
     if any(x.is_symlink() or x.is_junction() for x in [*reversed(p.parents),p]):
         raise ValueError('redirected path')
     p=p.resolve(strict=True)
-    if not p.is_file() or not any(p.is_relative_to(r) for r in ROOTS):
+    if not p.is_file() or not any(p.is_relative_to(r) for r in roots):
         raise ValueError('invalid file')
     return p
 
@@ -49,50 +106,96 @@ def failed(line):
             pass
 
 def logs():
-    return sorted(LOG.glob('*/*/*/codex-desktop-*-t0-*.log'),reverse=True,key=lambda p:p.stat().st_mtime)
+    files = []
+    for f in LOG.glob('*/*/*/codex-desktop-*-t0-*.log'):
+        try:
+            files.append((f.stat().st_mtime, f))
+        except OSError:
+            continue
+    return [f for _, f in sorted(files, reverse=True)]
+
 
 def current():
-    for f in logs()[:12]:
-        with f.open('rb') as s:
-            if b'Launching app ' not in s.read(524288): continue
-        pid=int(re.search(r'-(\d+)-t0-',f.name)[1])
-        h=process(0x100000,False,pid)
-        if h and wait(h,0)==258:
-            return h,f.name.split('-t0-')[0]
-        if h: close(h)
-    raise SystemExit('No active Codex desktop log')
+    for f in logs():
+        match = re.search(r'-(\d+)-t0-', f.name)
+        if not match:
+            continue
+        pid = int(match[1])
+        handle = process(0x100000, False, pid)
+        if not handle:
+            continue
+        try:
+            if wait(handle, 0) == 258:
+                with f.open('rb') as s:
+                    if b'Launching app ' in s.read(524288):
+                        return handle, f.name.split('-t0-')[0]
+        except OSError:
+            pass
+        close(handle)
+    return None
 
-def tail(f,offset,launch):
+
+def tail(f, offset, launch, since):
     with f.open('rb') as stream:
-        stream.seek(offset if offset<=f.stat().st_size else 0)
+        size = stream.seek(0, 2)
+        if size == offset:
+            return offset
+        stream.seek(offset if offset < size else 0)
         while True:
-            start=stream.tell()
-            line=stream.readline()
-            if not line.endswith(b'\n'): return start
-            page=failed(line)
-            if page: launch(page)
+            start = stream.tell()
+            line = stream.readline()
+            if not line.endswith(b'\n'):
+                return start
+            if line[:24] < since:
+                continue
+            page = failed(line)
+            if page:
+                launch(page)
 
-def watch(stop):
-    handle,prefix=current()
-    seen={}
+
+def watch(stop, follow=False):
+    # Filter by the original start time even when a new log appears after relaunch.
+    since = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3].encode() + b'Z'
+    seen = {}
+    offsets = {}
+
     def launch(p):
-        now=time.monotonic()
-        if now-seen.get(p,-10)>3:
-            seen[p]=now
-            try: os.startfile(str(p))
-            except OSError: pass
-    def files():
-        return LOG.glob('*/*/*/'+prefix+'-t0-*.log')
-    offsets={f:f.stat().st_size for f in files()}
-    if not offsets: raise SystemExit('Missing log')
-    while wait(stop,700)==258 and wait(handle,0)==258:
-        for f in files():
+        now = time.monotonic()
+        if now - seen.get(p, -10) > 3:
             try:
-                if f.stat().st_size!=offsets.get(f,0):
-                    offsets[f]=tail(f,offsets.get(f,0),launch)
-            except OSError: pass
+                os.startfile(str(p))
+                seen[p] = now
+            except OSError:
+                pass
+
+    while wait(stop, 0) == 258:
+        active = current()
+        if not active:
+            if not follow:
+                raise SystemExit('No active Codex desktop log')
+            wait(stop, 3000)
+            continue
+        handle, prefix = active
+        try:
+            while wait(stop, 700) == 258 and wait(handle, 0) == 258:
+                for f in LOG.glob('*/*/*/' + prefix + '-t0-*.log'):
+                    try:
+                        offsets[f] = tail(f, offsets.get(f, 0), launch, since)
+                    except OSError:
+                        continue
+        finally:
+            close(handle)
+        if not follow:
+            return
+
 
 def main(cmd):
+    if cmd in ('allow-dir', 'remove-dir'):
+        return set_folder(sys.argv[2], cmd == 'allow-dir')
+    if cmd == 'folders':
+        for folder in [*ROOTS, *extra_roots()]:
+            print(folder)
+        return
     if cmd=='open':
         os.startfile(str(resolve(sys.argv[2])))
         return
@@ -107,22 +210,32 @@ def main(cmd):
                         print(page.name)
                         return
         raise SystemExit('No eligible failed page')
-    if cmd=='start':
-        child=subprocess.Popen([sys.executable,'-I',__file__,'watch'],creationflags=subprocess.CREATE_NO_WINDOW,
+    if cmd in ('start', 'follow'):
+        mode = 'watch-follow' if cmd == 'follow' else 'watch'
+        child=subprocess.Popen([sys.executable,'-I',__file__,mode],creationflags=subprocess.CREATE_NO_WINDOW,
             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         time.sleep(1)
         if child.poll() not in (None,0): raise SystemExit('start failed')
         return main('status')
-    if cmd not in ('watch','status','stop'): raise SystemExit('open PATH | retry | start | stop | status')
+    if cmd not in ('watch','watch-follow','status','stop'): raise SystemExit('open PATH | retry | start | follow | stop | status | folders | allow-dir DIR | remove-dir DIR')
     h=event(None,True,False,r'Local\CodexLocalHtmlStopV1')
     exists=c.get_last_error()==183
     if not h: raise c.WinError(c.get_last_error())
     try:
-        if cmd=='watch' and not exists: watch(h)
+        if cmd in ('watch','watch-follow') and not exists:
+            watch(h, cmd == 'watch-follow')
         elif cmd=='stop' and exists:
             if not signal(h): raise c.WinError()
             print('stop requested')
-        else: print('running' if exists else 'stopped')
+        elif exists:
+            active = current()
+            if active:
+                close(active[0])
+                print('running; detected', active[1])
+            else:
+                print('running; waiting for Codex')
+        else:
+            print('stopped')
     finally: close(h)
 
 if __name__=='__main__':

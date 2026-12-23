@@ -4,6 +4,7 @@
 !/LICENSE
 !/.agents/
 !/plugins/
+!/tests/
 __pycache__/
 *.py[cod]
 *.log
