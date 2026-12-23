@@ -42,6 +42,27 @@ class TestBridge(unittest.TestCase):
         with self.assertRaises(ValueError):
             b.resolve(str(self.p))
 
+    def test_auto_waits_for_log_then_ends_with_process(self):
+        stop = b.event(None, True, False, None)
+        child = b.event(None, True, False, None)
+        self.addCleanup(b.close, stop)
+        with patch.object(b, 'current', side_effect=[None, (child, 'test')]) as find:
+            timer = threading.Timer(.8, b.signal, args=(child,))
+            timer.start()
+            try:
+                b.watch(stop, auto=True)
+            finally:
+                timer.join()
+            self.assertEqual(find.call_count, 2)
+
+    def test_auto_timeout(self):
+        stop = b.event(None, True, False, None)
+        self.addCleanup(b.close, stop)
+        with patch.object(b, 'current', return_value=None), patch.object(
+                b.time, 'monotonic', side_effect=[0, 91]):
+            with self.assertRaises(SystemExit):
+                b.watch(stop, auto=True)
+
     def test_relaunch(self):
         directory = b.LOG/'2026/01/01'
         directory.mkdir(parents=True)

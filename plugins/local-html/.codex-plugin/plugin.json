@@ -1,6 +1,6 @@
 {
   "name": "local-html",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "在 Windows 默认浏览器打开中文路径 HTML，并按需补开 Codex 按钮打开失败的页面。",
   "skills": "./skills/",
   "interface": {

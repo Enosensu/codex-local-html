@@ -115,17 +115,28 @@ def logs():
     return [f for _, f in sorted(files, reverse=True)]
 
 
+image_path = api('QueryFullProcessImageNameW', w.BOOL, w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD))
+
+
+def desktop(handle):
+    buf = c.create_unicode_buffer(32768)
+    size = w.DWORD(len(buf))
+    return (image_path(handle, 0, buf, c.byref(size))
+            and re.search(r'\\OpenAI\.Codex_[^\\]+__2p2nqsd0c76g0\\app\\(?:ChatGPT|Codex)\.exe$',
+                          buf.value, re.I))
+
+
 def current():
     for f in logs():
         match = re.search(r'-(\d+)-t0-', f.name)
         if not match:
             continue
         pid = int(match[1])
-        handle = process(0x100000, False, pid)
+        handle = process(0x101000, False, pid)
         if not handle:
             continue
         try:
-            if wait(handle, 0) == 258:
+            if wait(handle, 0) == 258 and desktop(handle):
                 with f.open('rb') as s:
                     if b'Launching app ' in s.read(524288):
                         return handle, f.name.split('-t0-')[0]
@@ -153,7 +164,8 @@ def tail(f, offset, launch, since):
                 launch(page)
 
 
-def watch(stop, follow=False):
+def watch(stop, follow=False, auto=False):
+    deadline = time.monotonic() + 90
     # Filter by the original start time even when a new log appears after relaunch.
     since = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3].encode() + b'Z'
     seen = {}
@@ -171,6 +183,9 @@ def watch(stop, follow=False):
     while wait(stop, 0) == 258:
         active = current()
         if not active:
+            if auto and time.monotonic() < deadline:
+                wait(stop, 500)
+                continue
             if not follow:
                 raise SystemExit('No active Codex desktop log')
             wait(stop, 3000)
@@ -190,6 +205,13 @@ def watch(stop, follow=False):
 
 
 def main(cmd):
+    if cmd in ('auto-on', 'auto-off', 'auto-status'):
+        action = {'auto-on':'enable', 'auto-off':'disable', 'auto-status':'status'}[cmd]
+        shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        script = Path(__file__).with_name('autostart.ps1')
+        subprocess.run([str(shell), '-NoProfile', '-NonInteractive', '-File', str(script),
+                        '-Action', action, '-Python', sys.executable], check=True)
+        return
     if cmd in ('allow-dir', 'remove-dir'):
         return set_folder(sys.argv[2], cmd == 'allow-dir')
     if cmd == 'folders':
@@ -217,13 +239,13 @@ def main(cmd):
         time.sleep(1)
         if child.poll() not in (None,0): raise SystemExit('start failed')
         return main('status')
-    if cmd not in ('watch','watch-follow','status','stop'): raise SystemExit('open PATH | retry | start | follow | stop | status | folders | allow-dir DIR | remove-dir DIR')
+    if cmd not in ('watch','watch-auto','watch-follow','status','stop'): raise SystemExit('auto-on | auto-off | auto-status | open PATH | retry | start | follow | stop | status | folders | allow-dir DIR | remove-dir DIR')
     h=event(None,True,False,r'Local\CodexLocalHtmlStopV1')
     exists=c.get_last_error()==183
     if not h: raise c.WinError(c.get_last_error())
     try:
-        if cmd in ('watch','watch-follow') and not exists:
-            watch(h, cmd == 'watch-follow')
+        if cmd in ('watch','watch-auto','watch-follow') and not exists:
+            watch(h, cmd == 'watch-follow', cmd == 'watch-auto')
         elif cmd=='stop' and exists:
             if not signal(h): raise c.WinError()
             print('stop requested')
