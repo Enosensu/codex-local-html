@@ -31,8 +31,8 @@ class TestBridge(unittest.TestCase):
         b.set_folder(str(self.folder), True)
 
     def test_paths(self):
-        self.assertEqual(b.resolve(self.p.as_uri()), self.p)
-        for value in ['file://server/share/a.html', self.p.as_uri() + '?a', str(self.p.with_suffix('.exe')),
+        self.assertEqual(b.resolve(self.p.as_uri()), b.Target(self.p))
+        for value in ['file://server/share/a.html', self.p.as_uri() + '?a\nb', str(self.p.with_suffix('.exe')),
                       self.p.as_uri().replace('01-', '%2E%2E/01-'), self.folder.anchor]:
             with self.assertRaises(ValueError):
                 b.resolve(value)
@@ -54,6 +54,32 @@ class TestBridge(unittest.TestCase):
             finally:
                 timer.join()
             self.assertEqual(find.call_count, 2)
+
+    def test_full_file_url(self):
+        path = self.folder / 'test #100%25.html'
+        path.touch()
+        base = path.as_uri()
+        for suffix in ('?at=pair', '?id=x+y&id=%2F%23%3F#step', '#part?x=1', '?#'):
+            with self.subTest(suffix=suffix):
+                raw = base + suffix
+                page = b.failed(line(path).replace(base.encode(), raw.encode()))
+                self.assertEqual(page, b.Target(path, suffix))
+                with patch.object(b, 'browser_exe', return_value='chrome.exe'), \
+                        patch.object(b.subprocess, 'Popen') as popen:
+                    b.open_target(page)
+                    self.assertEqual(popen.call_args.args[0], ['chrome.exe', raw])
+                    self.assertFalse(popen.call_args.kwargs['shell'])
+        self.assertEqual(b.resolve(base + '?q=测 试#片').suffix, '?q=%E6%B5%8B%20%E8%AF%95#%E7%89%87')
+
+    def test_params_do_not_expand_access(self):
+        for raw in ['file://host/share/a.html?at=pair',
+                    self.p.as_uri().replace('01-', '%2e%2e/01-') + '?at=pair',
+                    self.p.with_suffix('.exe').as_uri() + '?file=demo.html',
+                    self.p.parent.parent.as_uri() + '/outside.html?at=pair']:
+            with self.assertRaises(ValueError):
+                b.resolve(raw)
+        self.assertNotEqual(b.resolve(self.p.as_uri() + '?at=pair'),
+                            b.resolve(self.p.as_uri() + '?at=9'))
 
     def test_auto_timeout(self):
         stop = b.event(None, True, False, None)

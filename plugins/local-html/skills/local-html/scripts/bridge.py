@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 import json
 import os, re, sys, time, subprocess
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from typing import NamedTuple
+from urllib.parse import quote, unquote, urlsplit
 
 ROOTS = [Path.home()/'.codex/visualizations', Path.home()/'Documents/Codex']
 LOG = Path(os.environ['LOCALAPPDATA'])/'Packages/OpenAI.Codex_2p2nqsd0c76g0/LocalCache/Local/Codex/Logs'
@@ -76,14 +77,26 @@ def set_folder(raw, add):
     print('Folder list updated')
 
 
+class Target(NamedTuple):
+    path: Path
+    suffix: str = ''
+
+
 def resolve(raw):
+    if any(ord(x) < 32 or ord(x) == 127 for x in raw):
+        raise ValueError('control character in address')
+    suffix = ''
     roots = [*ROOTS, *extra_roots()]
     if raw.lower().startswith('file:'):
         if not re.match(r'^file:///[a-zA-Z]:/',raw,re.I):
             raise ValueError('local drive URLs only')
         u=urlsplit(raw)
-        if u.query or u.fragment:
-            raise ValueError('query or fragment unsupported')
+        # Decode only the local path. Keep escaped delimiters, '+' and repeated keys.
+        safe = "/?:@!$&'()*+,;=%-._~"
+        if '?' in raw.partition('#')[0]:
+            suffix = '?' + quote(u.query, safe=safe)
+        if '#' in raw:
+            suffix += '#' + quote(u.fragment, safe=safe + '#')
         raw=unquote(u.path[1:],errors='strict')
     if not re.match(r'^[a-zA-Z]:[\\/]',raw) or ':' in raw[2:] or any(ord(x)<32 for x in raw):
         raise ValueError('invalid path')
@@ -95,7 +108,39 @@ def resolve(raw):
     p=p.resolve(strict=True)
     if not p.is_file() or not any(p.is_relative_to(r) for r in roots):
         raise ValueError('invalid file')
-    return p
+    return Target(p, suffix)
+
+
+def browser_exe(ext):
+    # ASSOCSTR_EXECUTABLE returns the executable, never a command template.
+    query = c.WinDLL('shlwapi').AssocQueryStringW
+    query.argtypes = [w.DWORD, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.LPWSTR, c.POINTER(w.DWORD)]
+    query.restype = c.c_long
+    buffer = c.create_unicode_buffer(32768)
+    size = w.DWORD(len(buffer))
+    if query(0, 2, ext, 'open', buffer, c.byref(size)) != 0:
+        raise OSError('Cannot determine the HTML browser')
+    exe = Path(buffer.value)
+    supported = {'chrome.exe', 'msedge.exe', 'firefox.exe', 'brave.exe',
+                 'vivaldi.exe', 'opera.exe', 'chromium.exe'}
+    if (not exe.is_absolute() or exe.name.lower() not in supported
+            or drive_type(exe.anchor) != 3 or not exe.is_file()):
+        raise OSError('Unsupported default HTML handler for URL navigation')
+    return exe
+
+
+def open_target(target):
+    if not target.suffix:
+        os.startfile(str(target.path))
+        return
+    # Pass a single canonical file URL, never a shell command or a path with '?'.
+    uri = target.path.as_uri() + target.suffix
+    exe = browser_exe(target.path.suffix.lower())
+    if len(subprocess.list2cmdline([str(exe), uri])) > 32000:
+        raise OSError('File URL is too long')
+    subprocess.Popen([str(exe), uri], shell=False, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 
 def failed(line):
     m=FAIL.fullmatch(line)
@@ -175,7 +220,11 @@ def watch(stop, follow=False, auto=False):
         now = time.monotonic()
         if now - seen.get(p, -10) > 3:
             try:
-                os.startfile(str(p))
+                open_target(p)
+                # Expire old entries on the next launch.
+                for key in list(seen):
+                    if now - seen[key] > 3:
+                        del seen[key]
                 seen[p] = now
             except OSError:
                 pass
@@ -219,7 +268,7 @@ def main(cmd):
             print(folder)
         return
     if cmd=='open':
-        os.startfile(str(resolve(sys.argv[2])))
+        open_target(resolve(sys.argv[2]))
         return
     if cmd=='retry':
         for f in logs()[:10]:
@@ -228,8 +277,8 @@ def main(cmd):
                 for line in reversed(s.readlines()):
                     page=failed(line)
                     if page:
-                        os.startfile(str(page))
-                        print(page.name)
+                        open_target(page)
+                        print(page.path.name)
                         return
         raise SystemExit('No eligible failed page')
     if cmd in ('start', 'follow'):
